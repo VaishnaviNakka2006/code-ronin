@@ -13,7 +13,7 @@ from app.schemas.ai_submission import (
 from app.services.proficiency_service import ProficiencyService
 
 import random
-from datetime import date, timedelta
+from datetime import date, timedelta, datetime, timezone
 
 router = APIRouter(prefix="/missions", tags=["missions"])
 
@@ -100,10 +100,50 @@ async def submit_mission(
 
         raise HTTPException(status_code=404, detail="Mission not found")
 
+
     mission = mission_res.data[0]
+
+    # ENFORCE MISSION PROGRESSION ON THE BACKEND
+    prerequisites = {
+        1: None,  # Variable Initialization: available first
+        2: 1,     # The Broken Airlock requires Mission 1
+        3: 2,     # Corrupted Core requires Mission 2
+    }
+
+    required_mission_id = prerequisites.get(mission_id)
+
+    if mission_id not in prerequisites:
+        raise HTTPException(
+            status_code=400,
+            detail="Mission progression is not configured for this mission",
+        )
+
+    if required_mission_id is not None:
+        progress_res = (
+            supabase.table("user_progress")
+            .select("mission_id")
+            .eq("user_id", str(user.id))
+            .eq("mission_id", required_mission_id)
+            .execute()
+        )
+
+        print(
+            "MISSION LOCK DEBUG:",
+            "user_id =", str(user.id),
+            "mission_id =", mission_id,
+            "required_mission_id =", required_mission_id,
+            "progress_rows =", progress_res.data,
+        )
+
+        if not progress_res.data:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Complete mission {required_mission_id} before attempting mission {mission_id}",
+            )
 
     # RUN TESTS
     test_result = MissionEngine.run_tests(mission_id, req.code)
+
 
     # RECORD USER ATTEMPT
     try:
@@ -141,12 +181,14 @@ async def submit_mission(
 
             print("PROGRESS DATA:", progress_res.data)
 
-            # FIRST TIME COMPLETION ONLY
+            
+            # A successful test means the mission is completed
+            completed = True
+
+            # Award XP only for first-time completion
             if not progress_res.data:
-
-                completed = True
-
                 xp_base = mission.get("xp_base", 10)
+
 
                 difficulty_mult = {"easy": 1, "medium": 1.5, "hard": 2, "boss": 3}
 
@@ -154,6 +196,7 @@ async def submit_mission(
 
                 xp_gained = int(xp_base * mult)
 
+                
                 # STORE PROGRESS
                 supabase.table("user_progress").insert(
                     {
@@ -161,8 +204,10 @@ async def submit_mission(
                         "mission_id": mission_id,
                         "xp_earned": xp_gained,
                         "best_score": test_result["score"],
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
                     }
                 ).execute()
+
 
                 # UPDATE USER XP
                 profile = (

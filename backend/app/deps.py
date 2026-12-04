@@ -18,8 +18,7 @@ async def get_current_user(
     token = credentials.credentials
 
     try:
-        print("TOKEN RECEIVED:", token)
-        print("DOT COUNT:", token.count("."))
+
 
         auth_response = supabase.auth.get_user(token)
 
@@ -75,12 +74,13 @@ async def get_current_user(
 
         return user
 
+    except HTTPException:
+        raise
+
     except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print("AUTH ERROR:", e)
+        print("AUTH ERROR:", type(e).__name__, str(e))
 
         raise HTTPException(
             status_code=401,
             detail="Authentication failed"
-        )
+        ) from e

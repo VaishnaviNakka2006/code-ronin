@@ -118,6 +118,15 @@ class BattleWebSocketService {
     this.send({ type: 'join_room', room_id: roomId });
   }
 
+  // Private room commands (Pin-to-pin)
+  createPrivateRoom(difficulty: string): void {
+    this.send({ type: 'create_private_room', difficulty });
+  }
+
+  joinPrivateRoom(pin: string): void {
+    this.send({ type: 'join_private_room', pin: pin.toUpperCase() });
+  }
+
   ready(): void {
     this.send({ type: 'ready' });
   }
@@ -251,6 +260,12 @@ class BattleWebSocketService {
       case 'queue_left':
         this.status.set('connected');
         this.difficulty.set(null);
+        break;
+      case 'private_room_created':
+        // Store PIN and room info for private room creation
+        this.status.set('connected');
+        this.difficulty.set(data.difficulty);
+        this.roomId.set(data.room_id);
         break;
       case 'battle_found':
         this.status.set('matched');

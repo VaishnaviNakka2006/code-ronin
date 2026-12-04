@@ -30,10 +30,6 @@
       );
 
       if (!res.ok) {
-        console.error(
-          "Failed to load unread count:",
-          res.status
-        );
         unreadCount = 0;
         return;
       }
@@ -43,7 +39,8 @@
       unreadCount = data.count ?? 0;
 
     } catch (err) {
-      console.error(err);
+      // Silently fail on network/DNS errors — Supabase may be unreachable
+      unreadCount = 0;
     }
   }
 
@@ -69,10 +66,6 @@
       );
 
       if (!res.ok) {
-        console.error(
-          "Failed to load notifications:",
-          res.status
-        );
         notifications = [];
         return;
       }
@@ -80,7 +73,7 @@
       notifications = await res.json();
 
     } catch (err) {
-      console.error(err);
+      // Silently fail on network/DNS errors — Supabase may be unreachable
       notifications = [];
     }
   }

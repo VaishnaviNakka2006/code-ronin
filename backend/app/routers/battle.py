@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
 from app.db import supabase
+from app.services.execution.docker_runner import DockerRunner
 
 
 logger = logging.getLogger(__name__)
@@ -122,8 +123,46 @@ rooms: dict[str, dict] = {}
 
 user_room: dict[str, str] = {}
 
+# Private room PIN mapping: PIN -> room_id
+pin_to_room: dict[str, str] = {}
+
+# PIN expiry (10 minutes)
+PIN_EXPIRY_SECONDS = 600
+pin_created_at: dict[str, float] = {}
+
 queue_lock = asyncio.Lock()
 room_lock = asyncio.Lock()
+
+
+# ============================================================
+# PRIVATE ROOM HELPERS
+# ============================================================
+
+def generate_pin() -> str:
+    """Generate a 6-character alphanumeric PIN (no confusing chars)."""
+    import random
+    chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # No 0, O, I, 1
+    return "".join(random.choices(chars, k=6))
+
+
+async def cleanup_expired_pins():
+    """Remove expired PINs from memory."""
+    now = time.time()
+    expired = [
+        pin for pin, created in pin_created_at.items()
+        if now - created > PIN_EXPIRY_SECONDS
+    ]
+    for pin in expired:
+        room_id = pin_to_room.pop(pin, None)
+        pin_created_at.pop(pin, None)
+        if room_id:
+            room = rooms.get(room_id)
+            if room and room.get("player2_id") is None and room.get("status") == "waiting":
+                # Clean up orphaned private room
+                rooms.pop(room_id, None)
+                user_id = room.get("player1_id")
+                if user_id:
+                    user_room.pop(user_id, None)
 
 
 # ============================================================
@@ -270,73 +309,37 @@ async def generate_ai_problem(
 # CODE EXECUTION
 # ============================================================
 
+
 def run_battle_tests(test_cases: list, user_code: str) -> dict:
-    """
-    Execute submitted Python code against battle test cases.
-
-    MVP implementation.
-    """
-
-    passed = 0
+    """Run battle tests inside the Docker sandbox."""
     total = len(test_cases)
-    details = []
-
-    namespace = {}
 
     try:
-        # Same namespace is important for recursive functions.
-        exec(user_code, namespace, namespace)
+        runner = DockerRunner(timeout_seconds=5)
+        result = runner.execute_tests(user_code, test_cases)
+    except Exception:
+        logger.exception("Battle sandbox failed")
+        result = {
+            "error": "EXECUTION_ERROR: Sandbox unavailable",
+            "details": [],
+        }
 
-    except Exception as exc:
+    if "error" in result:
         return {
             "success": False,
             "score": 0.0,
             "tests_passed": 0,
             "total_tests": total,
-            "output": f"Code error: {str(exc)}",
-            "details": [],
+            "output": result["error"],
+            "details": result.get("details", []),
         }
 
-    for index, test_case in enumerate(test_cases):
-        test_input = test_case.get("input", "")
-        expected = str(
-            test_case.get("expected", "")
-        ).strip()
-
-        try:
-            actual_result = eval(
-                test_input,
-                namespace,
-                namespace,
-            )
-
-            actual = str(actual_result).strip()
-
-            is_pass = actual == expected
-
-        except Exception as exc:
-            actual = str(exc)
-            is_pass = False
-
-        if is_pass:
-            passed += 1
-
-        details.append(
-            {
-                "test_id": index + 1,
-                "passed": is_pass,
-                "expected": expected,
-                "actual": actual,
-            }
-        )
-
-    score = passed / total if total > 0 else 0.0
+    details = result["details"]
+    passed = result["tests_passed"]
 
     output_lines = []
-
     for detail in details:
         symbol = "✓" if detail["passed"] else "✗"
-
         output_lines.append(
             f"{symbol} Test {detail['test_id']}: "
             f"expected '{detail['expected']}', "
@@ -345,12 +348,13 @@ def run_battle_tests(test_cases: list, user_code: str) -> dict:
 
     return {
         "success": passed == total,
-        "score": score,
+        "score": passed / total if total else 0.0,
         "tests_passed": passed,
         "total_tests": total,
         "output": "\n".join(output_lines),
         "details": details,
     }
+
 
 
 # ============================================================
@@ -1436,6 +1440,316 @@ async def websocket_battle(
                 await send_room_state(room_id)
 
             # =================================================
+            # CREATE PRIVATE ROOM
+            # =================================================
+
+            elif msg_type == "create_private_room":
+                difficulty = data.get("difficulty", "easy")
+
+                if difficulty not in PROBLEMS:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Invalid difficulty",
+                        }
+                    )
+
+                    continue
+
+                # Clean up any existing private room for this user
+                existing_room_id = user_room.get(user_id)
+                if existing_room_id:
+                    existing_room = rooms.get(existing_room_id)
+                    if existing_room and existing_room.get("is_private"):
+                        pin = existing_room.get("pin")
+                        if pin:
+                            pin_to_room.pop(pin, None)
+                            pin_created_at.pop(pin, None)
+                        rooms.pop(existing_room_id, None)
+                    user_room.pop(user_id, None)
+
+                # Clean expired PINs periodically
+                await cleanup_expired_pins()
+
+                # Generate unique PIN
+                pin = generate_pin()
+                while pin in pin_to_room:
+                    pin = generate_pin()
+
+                room_id = str(uuid.uuid4())
+
+                async with room_lock:
+                    rooms[room_id] = {
+                        "battle_id": None,
+                        "player1_id": user_id,
+                        "player2_id": None,
+                        "difficulty": difficulty,
+                        "status": "waiting",
+                        "is_private": True,
+                        "pin": pin,
+                        "created_at": asyncio.get_event_loop().time(),
+                        "player1_ready": False,
+                        "player2_ready": False,
+                        "countdown_task": None,
+                        "problem": None,
+                        "timer_task": None,
+                        "time_remaining": 900,
+                        "started_at": None,
+                        "player1_final_submitted": False,
+                        "player2_final_submitted": False,
+                        "player1_final_score": 0.0,
+                        "player2_final_score": 0.0,
+                        "player1_final_time": None,
+                        "player2_final_time": None,
+                        "finalized": False,
+                    }
+
+                    user_room[user_id] = room_id
+                    pin_to_room[pin] = room_id
+                    pin_created_at[pin] = time.time()
+
+                # Create battle record in database (like matchmaking does)
+                try:
+                    logger.info(
+                        "CREATING PRIVATE BATTLE: room_id=%s player1=%s difficulty=%s pin=%s",
+                        room_id,
+                        user_id,
+                        difficulty,
+                        pin,
+                    )
+
+                    battle_response = (
+                        supabase
+                        .table("battles")
+                        .insert(
+                            {
+                                "room_id": room_id,
+                                "player1_id": user_id,
+                                "player2_id": None,
+                                "difficulty": difficulty,
+                                "status": "waiting",
+                            }
+                        )
+                        .execute()
+                    )
+
+                    logger.info(
+                        "PRIVATE BATTLE INSERT RESPONSE: %s",
+                        battle_response.data,
+                    )
+
+                    if not battle_response.data:
+                        raise Exception(
+                            "Battle was not created in database"
+                        )
+
+                    battle_id = battle_response.data[0]["id"]
+
+                    logger.info(
+                        "DATABASE PRIVATE BATTLE CREATED: battle_id=%s room_id=%s",
+                        battle_id,
+                        room_id,
+                    )
+
+                    async with room_lock:
+                        rooms[room_id]["battle_id"] = str(battle_id)
+
+                    logger.info(
+                        "PRIVATE BATTLE READY: room_id=%s battle_id=%s pin=%s",
+                        room_id,
+                        battle_id,
+                        pin,
+                    )
+
+                except Exception as exc:
+                    logger.error(
+                        "FAILED TO CREATE PRIVATE BATTLE: room_id=%s error=%s",
+                        room_id,
+                        exc,
+                    )
+
+                    async with room_lock:
+                        rooms.pop(room_id, None)
+                    user_room.pop(user_id, None)
+                    pin_to_room.pop(pin, None)
+                    pin_created_at.pop(pin, None)
+
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Failed to create private battle.",
+                        }
+                    )
+
+                    continue
+
+                # Notify creator
+                await websocket.send_json(
+                    {
+                        "type": "private_room_created",
+                        "pin": pin,
+                        "room_id": room_id,
+                        "difficulty": difficulty,
+                    }
+                )
+
+            # =================================================
+            # JOIN PRIVATE ROOM (by PIN)
+            # =================================================
+
+            elif msg_type == "join_private_room":
+                pin = data.get("pin", "").strip().upper()
+
+                if not pin or len(pin) != 6:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Invalid PIN format",
+                        }
+                    )
+
+                    continue
+
+                await cleanup_expired_pins()
+
+                room_id = pin_to_room.get(pin)
+
+                if not room_id:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Invalid or expired PIN",
+                        }
+                    )
+
+                    continue
+
+                async with room_lock:
+                    room = rooms.get(room_id)
+
+                    if not room:
+                        room_exists = False
+                    else:
+                        room_exists = True
+
+                        if room.get("player2_id") is not None:
+                            room_full = True
+                        elif room.get("status") != "waiting":
+                            room_started = True
+                        else:
+                            room_full = False
+                            room_started = False
+
+                if not room_exists:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Room not found",
+                        }
+                    )
+
+                    continue
+
+                if room_full:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Room is full",
+                        }
+                    )
+
+                    continue
+
+                if room_started:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "message": "Battle already started",
+                        }
+                    )
+
+                    continue
+
+                # Join the room
+                async with room_lock:
+                    room = rooms.get(room_id)
+                    if room:
+                        room["player2_id"] = user_id
+                        room["status"] = "ready"
+                        user_room[user_id] = room_id
+
+                # Update database battle record with player2
+                try:
+                    supabase.table("battles").update({
+                        "player2_id": user_id,
+                        "status": "ready",
+                    }).eq("room_id", room_id).execute()
+                except Exception as exc:
+                    logger.error("Failed to update battle with player2: %s", exc)
+
+                # Get usernames for notification
+                try:
+                    player1_response = (
+                        supabase
+                        .table("profiles")
+                        .select("username")
+                        .eq("id", room["player1_id"])
+                        .execute()
+                    )
+
+                    player2_response = (
+                        supabase
+                        .table("profiles")
+                        .select("username")
+                        .eq("id", user_id)
+                        .execute()
+                    )
+
+                    player1_name = (
+                        player1_response.data[0]["username"]
+                        if player1_response.data
+                        else "Player 1"
+                    )
+
+                    player2_name = (
+                        player2_response.data[0]["username"]
+                        if player2_response.data
+                        else "Player 2"
+                    )
+
+                except Exception:
+                    player1_name = "Player 1"
+                    player2_name = "Player 2"
+
+                # Notify both players
+                await send_to_user(
+                    room["player1_id"],
+                    {
+                        "type": "battle_found",
+                        "room_id": room_id,
+                        "opponent_username": player2_name,
+                        "difficulty": room["difficulty"],
+                    },
+                )
+
+                await send_to_user(
+                    user_id,
+                    {
+                        "type": "battle_found",
+                        "room_id": room_id,
+                        "opponent_username": player1_name,
+                        "difficulty": room["difficulty"],
+                    },
+                )
+
+                logger.info(
+                    "Private battle joined: %s vs %s (pin=%s)",
+                    player1_name,
+                    player2_name,
+                    pin,
+                )
+
+            # =================================================
             # READY
             # =================================================
 
@@ -2244,6 +2558,20 @@ async def websocket_battle(
             for queue in queues.values():
                 if user_id in queue:
                     queue.remove(user_id)
+
+        # Clean up private room if user was host and room is empty
+        room_id = user_room.pop(user_id, None)
+        if room_id:
+            room = rooms.get(room_id)
+            if room and room.get("is_private"):
+                # If player2 hasn't joined yet, clean up the room
+                if room.get("player2_id") is None and room.get("status") == "waiting":
+                    pin = room.get("pin")
+                    if pin:
+                        pin_to_room.pop(pin, None)
+                        pin_created_at.pop(pin, None)
+                    rooms.pop(room_id, None)
+                    logger.info("Cleaned up empty private room: %s", room_id)
 
         logger.info(
             "Battle WebSocket cleanup complete "

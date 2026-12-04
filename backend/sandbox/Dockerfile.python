@@ -1,14 +1,16 @@
+
 FROM python:3.11-slim
 
-# Create non-root user
-RUN useradd -m -u 1000 sandbox
-
-# Disable dangerous modules
-RUN echo "import builtins; blocked=['os','subprocess','socket','shutil']; real_import=builtins.__import__; builtins.__import__=lambda name,*a,**k: (_ for _ in ()).throw(ImportError(f'Module {name} blocked')) if name in blocked else real_import(name,*a,**k)" > /usr/local/lib/python3.11/site-packages/sitecustomize.py
+# Create a dedicated non-root user.
+RUN useradd --create-home --uid 1000 sandbox
 
 WORKDIR /sandbox
 
-# Switch to safe user AFTER system modifications
-USER sandbox
+# Use a non-root account by default.
+USER 1000:1000
 
-CMD ["python", "/sandbox/code.py"]
+# Run Python without writing bytecode files.
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+CMD ["python", "-I", "/sandbox/code.py"]

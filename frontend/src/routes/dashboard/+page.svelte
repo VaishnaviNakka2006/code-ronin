@@ -1,41 +1,10 @@
 ﻿<script lang="ts">
   import { onMount } from 'svelte';
   import { requireAuth } from '$lib/guards/authGuard';
-  
   import { goto } from '$app/navigation';
-  async function logout() {
-    await supabase.auth.signOut();
-    goto('/login');
-  }
-
-  async function testAIMission() {
-    try {
-      const {
-        data: { session }
-      } = await supabase.auth.getSession();
-
-
-      const res = await fetch(
-        `${import.meta.env.VITE_API_URL}/missions/generate-ai?difficulty=hard&topic=recursion`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${session?.access_token}`
-          }
-        }
-      );
-
-      const data = await res.json();
-
-
-      aiMission = data;
-    } catch (err) {
-      console.error(err);
-    }
-  }
+  import { signOut } from '$lib/stores/authStore';
 
   import { supabase } from '$lib/supabaseClient';
-
   import { user } from '$lib/stores/userStore';
 
   import RankBadge from '$lib/components/RankBadge.svelte';
@@ -85,8 +54,54 @@
     reward: ''
   };
 
-  onMount(async () => {
+  async function logout() {
+    await signOut();
+    // signOut handles redirect to /login
+  }
 
+  async function testAIMission() {
+    try {
+      const {
+        data: { session }
+      } = await supabase.auth.getSession();
+
+      const res = await fetch(
+        `${import.meta.env.VITE_API_URL}/missions/generate-ai?difficulty=hard&topic=recursion`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${session?.access_token}`
+          }
+        }
+      );
+
+      const data = await res.json();
+
+      aiMission = data;
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  function handleLevelUp() {
+    sound.play('levelup');
+
+    alert('RANK UP!');
+  }
+
+  async function loadCommunityGoal() {
+    try {
+      const res = await fetch(
+        `${import.meta.env.VITE_API_URL}/community/goal`
+      );
+
+      communityGoal = await res.json();
+    } catch (err) {
+      console.error(err);
+    }
+  }
+
+  onMount(async () => {
     await requireAuth();
 
     console.log('USER STORE:', $user);
@@ -95,29 +110,6 @@
 
     await loadCommunityGoal();
   });
-
-  async function loadCommunityGoal() {
-
-    try {
-
-      const res = await fetch(
-        `${import.meta.env.VITE_API_URL}/community/goal`
-      );
-
-      communityGoal = await res.json();
-
-    } catch (err) {
-
-      console.error(err);
-    }
-  }
-
-  function handleLevelUp() {
-
-    sound.play('levelup');
-
-    alert('RANK UP!');
-  }
 </script>
 
 <div class="min-h-screen p-8">
@@ -133,15 +125,18 @@
       <div class="flex gap-4">
 
         <RankBadge rank={$user.rank} />
-        
+
         <div class="text-neon-cyan">
           🔥 Streak: {$user.streak} days
         </div>
 
         <a
           href="/achievements"
-          class="px-4 py-2 rounded-lg border border-cyan-400 text-cyan-400 hover:bg-cyan-400 hover:text-black transition-all font-mono">🏆 ACHIEVEMENTS</a>
-        
+          class="px-4 py-2 rounded-lg border border-cyan-400 text-cyan-400 hover:bg-cyan-400 hover:text-black transition-all font-mono"
+        >
+          🏆 ACHIEVEMENTS
+        </a>
+
         <a
           href="/leaderboard"
           class="px-4 py-2 rounded-lg border border-cyan-400 text-cyan-400 hover:bg-cyan-400 hover:text-black transition-all font-mono"
@@ -161,6 +156,13 @@
           class="px-4 py-2 rounded-lg border border-yellow-400 text-yellow-400 hover:bg-yellow-400 hover:text-black transition-all font-mono"
         >
           ⚔️ BATTLE
+        </a>
+
+        <a
+          href="/battle/private"
+          class="px-4 py-2 rounded-lg border border-orange-400 text-orange-400 hover:bg-orange-400 hover:text-black transition-all font-mono"
+        >
+          🔐 PRIVATE BATTLE
         </a>
 
         <a
@@ -355,7 +357,7 @@
       </div>
 
     </div>
-  
+
   </div>
 
 </div>

@@ -1,3 +1,3 @@
 import os
 
-USE_DOCKER = False
+USE_DOCKER = True

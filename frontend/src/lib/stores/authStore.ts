@@ -1,6 +1,4 @@
 import { writable } from 'svelte/store';
-console.log('AUTH STORE VERSION 5555');
-console.log('AUTH STORE LOADED');
 
 import { supabase } from '$lib/supabaseClient';
 import type { User, Session } from '@supabase/supabase-js';
@@ -9,39 +7,75 @@ export const user = writable<User | null>(null);
 export const session = writable<Session | null>(null);
 
 export const signInWithGoogle = async () => {
-  const { data, error } =
-    await supabase.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        redirectTo: `${window.location.origin}/dashboard`
-      }
-    });
+  try {
+    const { data, error } =
+      await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo: `${window.location.origin}/auth/callback`
+        }
+      });
 
-  if (error) {
-    console.error('Google login error:', error);
+    if (error) {
+      console.error('Google login error:', error);
+    }
+
+    return data;
+  } catch (err) {
+    console.error('Google login error:', err);
   }
-
-  return data;
 };
 
 export const signInWithDiscord = async () => {
-  const { data, error } =
-    await supabase.auth.signInWithOAuth({
-      provider: 'discord',
-      options: {
-        redirectTo: `${window.location.origin}/dashboard`
-      }
-    });
+  try {
+    const { data, error } =
+      await supabase.auth.signInWithOAuth({
+        provider: 'discord',
+        options: {
+          redirectTo: `${window.location.origin}/auth/callback`
+        }
+      });
 
-  if (error) {
-    console.error('Discord login error:', error);
+    if (error) {
+      console.error('Discord login error:', error);
+    }
+
+    return data;
+  } catch (err) {
+    console.error('Discord login error:', err);
   }
+};
 
-  return data;
+export const signInWithApple = async () => {
+  try {
+    const { data, error } =
+      await supabase.auth.signInWithOAuth({
+        provider: 'apple',
+        options: {
+          redirectTo: `${window.location.origin}/auth/callback`
+        }
+      });
+
+    if (error) {
+      console.error('Apple login error:', error);
+    }
+
+    return data;
+  } catch (err) {
+    console.error('Apple login error:', err);
+  }
 };
 
 export const signOut = async () => {
-  await supabase.auth.signOut();
+  try {
+    const { error } = await supabase.auth.signOut();
+
+    if (error) {
+      console.error('Sign out error:', error);
+    }
+  } catch (err) {
+    console.error('Sign out error:', err);
+  }
 
   window.location.href = '/login';
 };
@@ -49,18 +83,18 @@ export const signOut = async () => {
 supabase.auth.onAuthStateChange(async (event, sess) => {
   console.log('Auth event:', event);
 
-  session.set(sess);
-  user.set(sess?.user ?? null);
-
-  if (!sess?.user) {
-    return;
-  }
-
-  console.log('Logged in user:', sess.user);
-
-  const userId = sess.user.id;
-
   try {
+    session.set(sess);
+    user.set(sess?.user ?? null);
+
+    if (!sess?.user) {
+      return;
+    }
+
+    console.log('Logged in user:', sess.user);
+
+    const userId = sess.user.id;
+
     const { data: existingProfile, error: profileError } =
       await supabase
         .from('profiles')
@@ -77,7 +111,6 @@ supabase.auth.onAuthStateChange(async (event, sess) => {
     }
 
     if (!existingProfile) {
-
       console.log('NO PROFILE FOUND');
 
       const emailName =
@@ -118,19 +151,22 @@ supabase.auth.onAuthStateChange(async (event, sess) => {
       );
     }
   } catch (err) {
-    console.error(
-      'UNEXPECTED PROFILE ERROR:',
-      err
-    );
+    // Silently fail — Supabase may be unreachable (DNS/network issue)
+    console.error('Auth state change handler error:', err);
   }
 });
 
 supabase.auth.getSession().then(({ data }) => {
-  session.set(data.session);
-  user.set(data.session?.user ?? null);
+  try {
+    session.set(data.session);
+    user.set(data.session?.user ?? null);
 
-  console.log(
-    'Current session:',
-    data.session
-  );
+    console.log(
+      'Current session:',
+      data.session
+    );
+  } catch (err) {
+    // Silently fail — Supabase may be unreachable
+    console.error('getSession error:', err);
+  }
 });
